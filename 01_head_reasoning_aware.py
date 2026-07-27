@@ -10,7 +10,7 @@ Saves R_h_analytical_matrix.npy (retrieval criticality, the variant
 (decision faithfulness) directly in one pass.
 
 Usage:
-  python 01_head_risk.py --domain book --gpu 0
+  python 01_head_reasoning_aware.py --domain book --gpu 0
 """
 
 import argparse

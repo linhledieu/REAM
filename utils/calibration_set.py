@@ -1,6 +1,6 @@
 """Builds the slow-thinking calibration set D_slow (\\S4.1 of the paper):
 500 correctly predicted, well-formed prompt-trace pairs from theta_S's own
-validation-split generations, used by 01_head_risk.py.
+validation-split generations, used by 01_head_reasoning_aware.py.
 
 Filtering: parse_ok, exact_match, and all four section tags present.
 Composition: a uniform random (seeded) sample of up to MAX_SAMPLES examples
