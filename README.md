@@ -45,7 +45,7 @@ run.py
 `02_head_update_sensitivity.py` can be run independently and in any order.
 All three steps must be completed before running `run.py`.
 
-### Quick start: one domain, end to end
+### Full Pipeline for One Domain
 
 The following example runs the complete pipeline for the `book` domain:
 
@@ -64,6 +64,3 @@ python 02_head_update_sensitivity.py \
 # 4. Allocate coefficients, merge the models, and evaluate
 python run.py --domain book --gpu 0
 ```
-
-# REAM
-# REAM
