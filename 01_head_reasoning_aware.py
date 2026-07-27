@@ -127,6 +127,7 @@ def run(cfg, out_dir, gpu_id, samples=None):
 
             c1_entries = []
             rate_attn_entries = []  # abs_t positions of every rate-section token -- no C1 gating
+            seen_sections_this_sample = set()  # denominator is counted once per (sample, section)
             for t in range(output_length):
                 abs_t = prompt_length + t
                 w_t = ids_list[abs_t]
@@ -138,7 +139,7 @@ def run(cfg, out_dir, gpu_id, samples=None):
 
                 # Attention-mass faithfulness measure runs independently of the
                 # C1/C2 retrieval-success pipeline below -- every rate token is
-                # included unconditionally. 
+                # included unconditionally.
                 if section == "rate":
                     rate_attn_entries.append(abs_t)
                     continue
@@ -152,10 +153,14 @@ def run(cfg, out_dir, gpu_id, samples=None):
 
                 kt = build_kt_mask(t, section, field_masks, section_spans, prompt_length, total_visible)
 
-                # Denominator (paper: sum |K^(s)(x)| over every content-token
-                # decoding step in S) 
-                ksize = int(kt.sum().item())
-                total_k_size += ksize
+                # Denominator: |K^(s)(x)| is added once per (sample, section) --
+                # the region size is a property of the section/sample, not of
+                # each individual decoding step, so it isn't re-added every
+                # time a step in that section survives the filters above.
+                if section not in seen_sections_this_sample:
+                    ksize = int(kt.sum().item())
+                    total_k_size += ksize
+                    seen_sections_this_sample.add(section)
 
                 k_pos = kt.nonzero(as_tuple=True)[0]
                 if k_pos.numel() == 0:
