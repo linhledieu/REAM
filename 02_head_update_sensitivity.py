@@ -1,35 +1,8 @@
 #!/usr/bin/env python3
 """
-Step 2 -- Head-Level Update Sensitivity (\\S4.2 of the paper): the diagonal
-empirical Fisher of theta_S, weighted by the squared fast-thinking update
-Delta_F, computed for the attention Q/K/V/O projections in a single
-backward pass per calibration record, then reduced into the two paired
-tracks 03_allocation.py consumes.
-
-Fisher accumulation (per layer l):
-  F_j is accumulated per attention parameter j via accumulate_head_risk,
-  using raw gradients from one forward+backward pass per calibration
-  record (never batch-summed), divided by N at the end -- the empirical-
-  Fisher convention of Eq. (6). Only Q/K/V/O parameters have
-  requires_grad=True; FFN parameters are frozen throughout and excluded
-  from both the backward pass and the accumulation.
-
-  d_h_q[l,h], d_h_o[l,h]: per-query-head Fisher-weighted risk, H_q-sized.
-  d_h_k[l,g], d_h_v[l,g]: per-GQA-group Fisher-weighted risk, H_kv-sized
-    (K/V weight matrices are physically group-sized, not query-head-sized;
-    grad.view(H_kv, h_dim, -1) in accumulate_head_risk reflects this).
-
-Two-track combine (paired per Eq. d_{l,h}^{QO}, d_{l,g}^{KV}):
-  d_h_QO[l,h] = 0.5*(d_h_q[l,h] + d_h_o[l,h])   -- [num_layers, H_q]
-  d_g_KV[l,g] = 0.5*(d_h_k[l,g] + d_h_v[l,g])   -- [num_layers, H_kv]
-
-Update-magnitude terms (w_b in Eq. budgeted_allocation), computed from
-RAW (unsquared) task-vector deltas -- independent of the Fisher accumulation
-above, which uses delta_sq (squared deltas) instead:
-  w_h_QO[l,h] = ||concat(dQ_proj[l][h], dO_proj[l][h])||         -- [num_layers, H_q]
-  w_g_KV[l,g] = ||concat(avg_dK[l][g], avg_dV[l][g])||           -- [num_layers, H_kv]
-  avg_dK/avg_dV are the raw per-group dK_proj/dV_proj deltas, produced by
-  average_kv_group_deltas(h // gqa_ratio).
+Step 2 -- Head-Level Update Sensitivity (\\S4.2): diagonal empirical Fisher
+of theta_S (Eq. 5), weighted by the squared fast-thinking update, reduced
+into the paired Q/O and K/V tracks (Eq. 6-7) that 03_allocation.py consumes.
 
 Usage:
   python 02_head_update_sensitivity.py --domain book --out_dir /path/to/output_dir [--gpu 0]
@@ -58,11 +31,8 @@ def build_attn_delta_sq_cache(ptv, num_layers, H_q, H_kv):
         dq = torch.stack([ptv["qk"][layer][h]["dQ_proj"] for h in range(H_q)], dim=0).transpose(1, 2)
         cache["q"][layer] = (dq ** 2).contiguous()
 
-        # movedim, not transpose: O_proj's per-head axis is on the INPUT side
-        # of the projection (opposite of Q/K/V, where it's on the output
-        # side -- see build_task_vectors.py's dO slicing), so stacking heads
-        # here lands the head axis at position 1, not 0 -- matches
-        # attn_head_axis["o"]=1 below.
+        # movedim not transpose: O's per-head axis is on the INPUT side
+        # (opposite of Q/K/V), landing the head axis at position 1 -- matches attn_head_axis["o"]=1 below.
         do = torch.stack([ptv["vo"][layer][h]["dO_proj"] for h in range(H_q)], dim=0).movedim(0, 1)
         cache["o"][layer] = (do ** 2).contiguous()
 
@@ -80,7 +50,7 @@ def compute_delta_norms(ptv, num_layers, H_Q, H_KV, gqa_ratio):
     """w_h_QO[l,h] = ||concat(dQ_proj[l][h], dO_proj[l][h])||, w_g_KV[l,g] =
     ||concat(avg_dK[l][g], avg_dV[l][g])|| -- the RAW (unsquared) delta
     norms paired with d_h_QO/d_g_KV for the allocator's water-filling
-    objective (w_b in Eq. budgeted_allocation)."""
+    objective (w_b in Eq. 7)."""
     w_h_QO = torch.zeros(num_layers, H_Q)
     w_g_KV = torch.zeros(num_layers, H_KV)
 
@@ -90,9 +60,7 @@ def compute_delta_norms(ptv, num_layers, H_Q, H_KV, gqa_ratio):
             dO = ptv["vo"][layer][h]["dO_proj"]
             w_h_QO[layer, h] = torch.cat([dQ.flatten(), dO.flatten()]).norm()
 
-        # Sanity: dK_proj/dV_proj must be identical across all heads in a KV
-        # group -- they are reads of the same physical weight (GQA sharing),
-        # not independent per-head values.
+        # Sanity: dK_proj/dV_proj must match across a KV group's heads (GQA sharing).
         for g in range(H_KV):
             members = list(range(g * gqa_ratio, (g + 1) * gqa_ratio))
             dK_group = [ptv["qk"][layer][h]["dK_proj"] for h in members]
@@ -170,8 +138,7 @@ def main():
     gqa_ratio = H_q // H_kv
     print(f"  H_q={H_q} H_kv={H_kv} head_dim={head_dim} num_layers={num_layers}", flush=True)
 
-    # .train() needed for gradient checkpointing; attention_dropout=0.0 in
-    # ReZero configs, so no stochasticity introduced.
+    # .train() needed for gradient checkpointing; attention_dropout=0.0, so no stochasticity.
     model.train()
     model.requires_grad_(False)
     trainable_names = set()
@@ -269,8 +236,7 @@ def main():
         print(f"  d_h_raw_{pt}: shape={tuple(d.shape)} min={d.min().item():.6g} "
               f"mean={d.mean().item():.6g} max={d.max().item():.6g} nan={torch.isnan(d).any().item()}", flush=True)
 
-    # Two-track combine, done in-process (ptv is already resident, no need
-    # to round-trip the raw per-projection tensors through disk).
+    # Two-track combine, done in-process (ptv already resident, no disk round-trip needed).
     d_h_QO = 0.5 * (d_h_raw["q"] + d_h_raw["o"])  # [L, H_q] -- per head, no broadcast
     d_g_KV = 0.5 * (d_h_raw["k"] + d_h_raw["v"])  # [L, H_kv] -- per group, no broadcast
     assert not torch.isnan(d_h_QO).any() and not torch.isnan(d_g_KV).any()

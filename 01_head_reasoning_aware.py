@@ -1,13 +1,8 @@
 #!/usr/bin/env python3
 """
-Step 1 -- Head-Level Reasoning Importance (\\S4.1 of the paper): retrieval
-criticality R_h/kappa and decision faithfulness. TF-IDF variant: retrieval
-events on stopword/punctuation tokens are dropped entirely, and surviving
-content-token events are weighted by tf * idf.
-
-Saves R_h_analytical_matrix.npy (retrieval criticality, the variant
-03_allocation.py / run.py consume) and rate_attention_faithfulness.npz
-(decision faithfulness) directly in one pass.
+Step 1 -- Head-Level Reasoning Importance (\\S4.1): retrieval criticality
+(R_h/kappa) and decision faithfulness, saved as R_h_analytical_matrix.npy
+and rate_attention_faithfulness.npz for 03_allocation.py / run.py.
 
 Usage:
   python 01_head_reasoning_aware.py --domain book --gpu 0
@@ -140,26 +135,18 @@ def run(cfg, out_dir, gpu_id, samples=None):
                 if section == "other":
                     continue
 
-                # Attention-mass faithfulness measure runs independently of the
-                # C1/C2 retrieval-success pipeline below -- every rate token is
-                # included unconditionally.
+                # Rate tokens skip C1/C2 gating -- faithfulness is measured unconditionally.
                 if section == "rate":
                     rate_attn_entries.append(abs_t)
                     continue
 
-                # Stopwords/punctuation are excluded from the C1/C2 retrieval
-                # pipeline entirely -- they trivially match almost anywhere in
-                # the source region, inflating both numerator and denominator
-                # of R_h with content-free events.
+                # Stopwords/punctuation excluded -- they trivially match anywhere, inflating R_h.
                 if is_stopword_or_punct_token(w_t, tokenizer):
                     continue
 
                 kt = build_kt_mask(t, section, field_masks, section_spans, prompt_length, abs_t)
 
-                # Denominator: |K^(s)(x)| is added once per (sample, section) --
-                # the region size is a property of the section/sample, not of
-                # each individual decoding step, so it isn't re-added every
-                # time a step in that section survives the filters above.
+                # |K^(s)(x)| added once per (sample, section), not per decoding step.
                 if section not in seen_sections_this_sample:
                     ksize = int(kt.sum().item())
                     total_k_size += ksize
@@ -221,15 +208,12 @@ def run(cfg, out_dir, gpu_id, samples=None):
                         j_clip = j_stars.clamp(max=n_kt - 1)
                         in_kt = kt_gpu[j_clip] & (j_stars < n_kt)
                         right = _ids_gpu[j_stars] == _w_ts[idx]
-                        # TF-IDF weight of the retrieved token -- content-rare
-                        # tokens contribute more to g_h than common ones.
+                        # rare tokens weight more toward g_h than common ones
                         success = (in_kt & right).float() * _weights[idx]
 
                         layer_success += success
 
-                    # Rate-stage attention-mass faithfulness -- sums raw
-                    # (non-argmax) attention weight within each region, per
-                    # rate token, per head.
+                    # Faithfulness: raw (non-argmax) attention mass per region, per rate token.
                     rate_mass_prompt = torch.zeros(H, device=device, dtype=torch.float32)
                     rate_mass_analyze = torch.zeros(H, device=device, dtype=torch.float32)
                     rate_mass_match = torch.zeros(H, device=device, dtype=torch.float32)
@@ -295,8 +279,7 @@ def run(cfg, out_dir, gpu_id, samples=None):
     elapsed_total = time.time() - t0
     print(f"\nFinished {total - n_skipped}/{total} samples in {elapsed_total/60:.1f} min (skipped {n_skipped})")
 
-    # R_h/kappa (retrieval criticality), this is the variant
-    # 03_allocation.py / run.py consume directly
+    # R_h/kappa (retrieval criticality) -- consumed by 03_allocation.py/run.py.
     g_h = g_h_gpu.cpu().numpy().astype(np.float64)
     R_h = g_h / (total_k_size + 1e-8)
     np.save(str(out_dir / "R_h_analytical_matrix.npy"), R_h)
@@ -305,9 +288,7 @@ def run(cfg, out_dir, gpu_id, samples=None):
     avg_attn_to_analyze = rate_attn_mass_analyze_gpu.cpu().numpy().astype(np.float64) / (n_samples_with_rate_token + 1e-8)
     avg_attn_to_match = rate_attn_mass_match_gpu.cpu().numpy().astype(np.float64) / (n_samples_with_rate_token + 1e-8)
 
-    # faith_{l,h} (decision faithfulness, paper eq. 3): share of each head's
-    # RATE-step attention mass directed to MATCH vs ANALYZE (= USER+ITEM) and
-    # PROMPT
+    # faith_{l,h} (Eq. 3): share of RATE attention directed to MATCH vs ANALYZE/PROMPT.
     faith = avg_attn_to_match / (
         avg_attn_to_match + avg_attn_to_analyze + avg_attn_to_prompt + 1e-8
     )

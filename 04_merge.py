@@ -1,25 +1,8 @@
-"""Step 4: Apply per-head coefficients and produce merged checkpoint.
-
-Delta format (task vector pickle, built by utils/build_task_vectors.py):
-  ptv['qk'][layer][head]['dQ_proj']  [d_model, head_dim]
-  ptv['qk'][layer][head]['dK_proj']  [d_model, head_dim]
-  ptv['vo'][layer][head]['dV_proj']  [d_model, head_dim]
-  ptv['vo'][layer][head]['dO_proj']  [d_model, head_dim]
-  ptv['ffn'][layer]['dGate_proj']    full matrix
-  ptv['ffn'][layer]['dUp_proj']      full matrix
-  ptv['ffn'][layer]['dDown_T_proj']  full matrix
-
-Application convention (same as unified_model_merge.py):
-  q_proj: weight[h*hd:(h+1)*hd, :]      += alpha_h_QO * dQ.T
-  k_proj: weight[kvh*hd:(kvh+1)*hd, :]  += alpha_g_KV * avg(dK.T)  (kvh = h // gqa_ratio, averaged over group)
-  v_proj: same as k
-  o_proj: weight[:, h*hd:(h+1)*hd]      += alpha_h_QO * dO       (column slice, no transpose)
-  ffn:    weight += alpha_ffn * delta   (alpha_ffn = per-layer mean of that
-          layer's Q/O head coefficients when alpha_ffn.pt is present)
-
-theta* = theta_S + sum_b alpha_b* Delta_{F,b} (the paper's merge equation, \\S4.3)
-has no global scale term.
-"""
+"""Step 4: apply per-head/group/layer merge coefficients alpha* to theta_S
+and produce the merged checkpoint (paper's merge equation, Eq. 8). Q/K/V
+slice rows then transpose; O slices columns with no transpose, since its
+per-head axis sits on the projection's input side, not the output side
+(Sec 4.2)."""
 import argparse
 import json
 import os
@@ -58,8 +41,7 @@ def main():
         pt: torch.load(os.path.join(cfg["coefficients_dir"], f"alpha_{pt}.pt"), map_location="cpu").float()
         for pt in ("q", "k", "v", "o")
     }
-    # The paper defines one coefficient per paired block -- alpha_h_QO for a
-    # query head, alpha_g_KV for a GQA group.
+    # One coefficient per paired block: alpha_h_QO per query head, alpha_g_KV per GQA group.
     assert torch.allclose(alpha["q"], alpha["o"]), (
         "alpha_q.pt and alpha_o.pt differ -- the paper's single alpha_h_QO "
         "per query head assumption is violated; check whatever wrote these files."
@@ -68,8 +50,7 @@ def main():
         "alpha_k.pt and alpha_v.pt differ -- the paper's single alpha_g_KV "
         "per GQA group assumption is violated; check whatever wrote these files."
     )
-    # Per-layer FFN coefficient: mean of that layer's Q/O head-level
-    # coefficients.
+    # Per-layer FFN coefficient: mean of that layer's Q/O head-level coefficients.
     alpha_ffn_path = os.path.join(cfg["coefficients_dir"], "alpha_ffn.pt")
     if os.path.exists(alpha_ffn_path):
         alpha_ffn = torch.load(alpha_ffn_path, map_location="cpu").float()
@@ -161,9 +142,7 @@ def main():
                     (a_v * avg).to(dtype)
                 attn_mod_count += 1
 
-        # Apply FFN. If alpha_ffn is available, use the per-layer coefficient
-        # (mean of that layer's Q/O head-level alphas); otherwise fall back to
-        # a flat coefficient of 1.0 (previous behavior).
+        # Apply FFN: per-layer alpha_ffn if available, else a flat 1.0 fallback.
         for li, ffn_data in ptv.get("ffn", {}).items():
             layer = model.model.layers[li]
             a_ffn = float(alpha_ffn[li].item()) if alpha_ffn is not None else 1.0
@@ -178,8 +157,7 @@ def main():
             if "dDown_T_proj" in ffn_data:
                 d = ffn_data["dDown_T_proj"].float()
                 w = layer.mlp.down_proj.weight
-                # down_proj is [hidden_size, intermediate_size]; these differ
-                # for every supported backbone (e.g. 2048 vs 11008).
+                # down_proj shape [hidden_size, intermediate_size] differs per backbone (e.g. 2048 vs 11008).
                 if d.shape == w.shape:
                     w.data += (a_ffn * d).to(dtype)
                 elif d.T.shape == w.shape:

@@ -41,9 +41,10 @@ run.py
         allocate coefficients → merge checkpoints → evaluate
 ```
 
-`build_task_vectors.py`, `01_head_reasoning_aware.py`, and
-`02_head_update_sensitivity.py` can be run independently and in any order.
-All three steps must be completed before running `run.py`.
+`build_task_vectors.py` and `01_head_reasoning_aware.py` can be run
+independently and in any order. `02_head_update_sensitivity.py` must run
+after `build_task_vectors.py`, since it loads the task vector pickle that
+script produces. All three steps must be completed before running `run.py`.
 
 ### Full Pipeline for One Domain
 
@@ -62,5 +63,5 @@ python 02_head_update_sensitivity.py \
     --out_dir /path/to/fisher_output_dir
 
 # 4. Allocate coefficients, merge the models, and evaluate
-python run.py --domain book --gpu 0
+python run.py --domain book --gpu 0 --out_root /path/to/output_root
 ```

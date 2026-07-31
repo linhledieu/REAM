@@ -1,22 +1,10 @@
-"""Central configuration for all REAM pipeline stages:
+"""Central configuration for all REAM pipeline stages: 01_head_reasoning_aware.py
+-> 02_head_update_sensitivity.py -> run.py (run.py drives 03_allocation.py and
+04_merge.py internally). Each script receives --domain and loads its config here.
 
-01_head_reasoning_aware.py -> 02_head_update_sensitivity.py ->
-03_allocation.py -> 04_merge.py -> run.py
-
-Each script receives --domain and loads its configuration here. To add a
-domain or backbone, copy an existing entry and update the paths and settings.
-
-Correctness-critical fields:
-
-* chat_boundary / field_end_marker: must match the backbone's chat template;
-  used to separate prompt and response and bound prompt-field masks.
-* h_q / h_kv: query and KV head counts. Incorrect values silently corrupt
-  GQA grouping in Fisher aggregation and merging.
-* late_start / late_end: backbone-specific FFN exclusion window (§4.3).
-  Re-validate it before applying the configuration to another backbone.
-
-DOMAINS/get() serves the main pipeline. load_config()/get_defaults() provides
-04_merge.py with JSON-serializable overrides because it runs as a subprocess.
+Correctness-critical: chat_boundary/field_end_marker must match the backbone's
+chat template; h_q/h_kv must be exact (GQA); late_start/late_end is backbone-
+specific -- re-validate all three before adding a new backbone/domain.
 """
 
 import json
@@ -45,18 +33,13 @@ DOMAINS = {
 
         "test_data": "<path_to_test_split_parquet_or_equivalent>",
 
-        # Optional, only if this backbone/dtype combination needs it:
-        # "step1_dtype": "bfloat16",  # override if float16 causes numerical
-        #                              # issues (e.g. attention-softmax overflow)
-        #                              # for your specific backbone.
+        # Optional override if float16 causes numerical issues (e.g. attention-softmax overflow):
+        # "step1_dtype": "bfloat16",
     },
 }
 
-# Shared REAM recipe hyperparameters (identical across domains/backbones in
-# all production runs reported in the paper). The paper's s_b =
-# exp(gamma*(kappa_b + faith_b)) * d_b uses a single shared GAMMA scaling
-# both kappa and faith -- not two separate coefficients -- so there is
-# deliberately no separate "beta_faith" constant here.
+# Shared REAM hyperparameters (identical across domains/backbones). s_b =
+# exp(gamma*(kappa_b+faith_b))*d_b uses one shared GAMMA -- no separate "beta_faith".
 ALPHA_BAR = 1.0   # bar-alpha: per-coefficient cap
 GAMMA = 3.0       # gamma: exponential-multiplier strength
 FRAC = 0.30       # rho: injection-budget fraction

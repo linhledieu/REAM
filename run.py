@@ -1,13 +1,10 @@
 #!/usr/bin/env python3
-"""End-to-end production driver: solve per-head/group/layer merge
-coefficients (\\S4.3 allocation), apply them to build a merged checkpoint
-(04_merge.py), and evaluate it -- for any of the four domain/backbone
-pairings via --domain. Assumes 01_head_reasoning_aware.py and 02_head_update_sensitivity.py
-have already been run for this domain (their outputs are read from
-configs.py's retrieval_criticality_dir/fisher_base paths).
+"""End-to-end driver: allocate merge coefficients (Sec 4.3), merge the
+checkpoint, and evaluate. Requires 01_head_reasoning_aware.py and
+02_head_update_sensitivity.py to have already run for this domain.
 
 Usage:
-  python run.py --domain book [--gpu 0]
+  python run.py --domain book --out_root /path/to/output_root [--gpu 0]
 """
 import argparse
 import importlib.util
@@ -49,10 +46,8 @@ def solve_and_save(cfg, coef_dir, late_start=None, late_end=None, alpha_bar=None
     kappa_h = compute_kappa(np.load(R_h_path))
     faith_h = np.load(faith_path, allow_pickle=True)["fine_faithfulness_match"]
 
-    # late_start/late_end/alpha_bar/late_ceil/frac all default to configs.py's
-    # per-domain/production choice but can be overridden (e.g. to test an
-    # alternative window/coefficient from a sweep) without touching the
-    # production default.
+    # late_start/late_end/alpha_bar/late_ceil/frac default to configs.py's production
+    # choice, overridable per-call (e.g. for a sweep) without touching the default.
     GAMMA = configs.GAMMA
     FRAC = configs.FRAC if frac is None else frac
     ALPHA_BAR = configs.ALPHA_BAR if alpha_bar is None else alpha_bar
@@ -163,9 +158,7 @@ def main():
     ckpt_dir = f"{args.out_root}/{args.domain}{args.tag_suffix}/merged"
     eval_out = f"{args.out_root}/{args.domain}{args.tag_suffix}/eval"
 
-    # yelp_7b (Qwen2.5-7B) needs a smaller eval batch size than the 3B
-    # domains to fit the same GPU memory budget -- matches the original
-    # production yelp_7b eval's batch_size=4 (vs. 8 for 3B domains).
+    # yelp_7b (Qwen2.5-7B) needs a smaller eval batch size (4 vs. 8) for the same GPU memory budget.
     batch_size = 4 if cfg["backbone"] == "qwen2.5-7b" else 8
 
     solve_and_save(cfg, coef_dir, args.late_start, args.late_end, args.alpha_bar, args.late_ceil, args.frac)

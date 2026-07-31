@@ -1,10 +1,5 @@
-"""Two-track alpha* solver for the Q/O and K/V risk tracks.
-
-Each track independently solves:
-  max sum(w * alpha)  s.t.  sum(s * alpha^2) <= eps,  0 <= alpha <= alpha_bar
-water-filling: alpha_i = clip(w_i/(2*mu*s_i), 0, alpha_bar), mu found by
-bisection so the risk constraint is satisfied (Appendix KKT derivation).
-"""
+"""Two-track alpha* water-filling solver for the Q/O and K/V risk tracks
+(Sec 4.3, Eq. 7; KKT derivation in Appendix B.8)."""
 import numpy as np
 
 
@@ -15,9 +10,6 @@ def risk_term(kappa, faith, d, gamma):
 
 
 def group_max(x_h, gqa_ratio, H_kv):
-    """Reduce per-head (num_layers, H_q) to per-group (num_layers, H_kv) via
-    max over each group's member heads -- protects the worst-case head in
-    the group. Used to derive kappa_g/faith_g from their per-head values."""
     assert x_h.shape[1] == gqa_ratio * H_kv, (
         f"H_q={x_h.shape[1]} != gqa_ratio*H_kv={gqa_ratio * H_kv} -- "
         "h_q/h_kv config mismatch would silently drop heads from the group max"
@@ -29,7 +21,7 @@ def group_max(x_h, gqa_ratio, H_kv):
 
 
 def solve_budgeted_injection(w, r, alpha_bar, eps, tol=1e-10, max_expand=60):
-    """max sum(w*alpha) s.t. sum(r*alpha^2) <= eps, 0<=alpha<=alpha_bar.
+    """max sum(w*alpha) s.t. sum(r*alpha^2) <= eps, 0<=alpha<=alpha_bar (Eq. 7).
 
     w, r: 1D arrays, same length. r<=0 (zero risk) heads always saturate at
     alpha_bar regardless of mu, since they cost nothing against the budget.
@@ -74,7 +66,7 @@ def solve_budgeted_injection(w, r, alpha_bar, eps, tol=1e-10, max_expand=60):
 
 def compute_kappa(R_h, delta=1e-8):
     """R_h: any shape. Returns kappa of the same shape, in [0,1] via a
-    log-zscore-sigmoid normalization."""
+    log-zscore-sigmoid normalization (paper Sec 4.1.1, kappa_{l,h})."""
     logR = np.log(R_h + delta)
     mu, s = logR.mean(), logR.std() + 1e-12
     z = (logR - mu) / s
