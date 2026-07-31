@@ -15,6 +15,7 @@ Usage:
 
 import argparse
 import time
+from collections import namedtuple
 from pathlib import Path
 
 import numpy as np
@@ -38,6 +39,8 @@ from utils.span_masks import (
 )
 
 MAX_SEQ_LEN = 6144
+
+C1Entry = namedtuple("C1Entry", ["abs_t", "w_t", "kt", "weight"])
 
 
 # ─── Main pass ──────────────────────────────────────────────────────────────
@@ -65,8 +68,8 @@ def run(cfg, out_dir, gpu_id, samples=None):
     tokenizer = AutoTokenizer.from_pretrained(cfg["model_r_path"])
 
     print(f"Building TF-IDF table over {total} samples...")
-    TFIDF_IDF, TFIDF_DEFAULT_IDF = build_idf_table(d_slow, tokenizer)
-    print(f"TF-IDF vocabulary: {len(TFIDF_IDF)} content tokens")
+    idf_table, default_idf = build_idf_table(d_slow, tokenizer)
+    print(f"TF-IDF vocabulary: {len(idf_table)} content tokens")
 
     dtype_str = cfg.get("step1_dtype", "float16")
     model = AutoModelForCausalLM.from_pretrained(
@@ -83,18 +86,20 @@ def run(cfg, out_dir, gpu_id, samples=None):
 
     attn_modules = [layer.self_attn for layer in model.model.layers]
 
+    def zeros():
+        return torch.zeros((NUM_LAYERS, NUM_HEADS), dtype=torch.float32, device=device)
 
-    g_h_gpu = torch.zeros((NUM_LAYERS, NUM_HEADS), dtype=torch.float32, device=device)
+    g_h_gpu = zeros()
     total_k_size = 0.0
     n_skipped = 0
     t0 = time.time()
 
-    rate_attn_mass_prompt_gpu = torch.zeros((NUM_LAYERS, NUM_HEADS), dtype=torch.float32, device=device)
-    rate_attn_mass_analyze_gpu = torch.zeros((NUM_LAYERS, NUM_HEADS), dtype=torch.float32, device=device)
-    rate_attn_mass_match_gpu = torch.zeros((NUM_LAYERS, NUM_HEADS), dtype=torch.float32, device=device)
-    sample_rate_mass_prompt_gpu = torch.zeros((NUM_LAYERS, NUM_HEADS), dtype=torch.float32, device=device)
-    sample_rate_mass_analyze_gpu = torch.zeros((NUM_LAYERS, NUM_HEADS), dtype=torch.float32, device=device)
-    sample_rate_mass_match_gpu = torch.zeros((NUM_LAYERS, NUM_HEADS), dtype=torch.float32, device=device)
+    rate_attn_mass_prompt_gpu = zeros()
+    rate_attn_mass_analyze_gpu = zeros()
+    rate_attn_mass_match_gpu = zeros()
+    sample_rate_mass_prompt_gpu = zeros()
+    sample_rate_mass_analyze_gpu = zeros()
+    sample_rate_mass_match_gpu = zeros()
     n_samples_with_rate_token = 0
 
     chat_boundary = cfg["chat_boundary"]
@@ -135,8 +140,6 @@ def run(cfg, out_dir, gpu_id, samples=None):
                 if section == "other":
                     continue
 
-                total_visible = abs_t
-
                 # Attention-mass faithfulness measure runs independently of the
                 # C1/C2 retrieval-success pipeline below -- every rate token is
                 # included unconditionally.
@@ -151,7 +154,7 @@ def run(cfg, out_dir, gpu_id, samples=None):
                 if is_stopword_or_punct_token(w_t, tokenizer):
                     continue
 
-                kt = build_kt_mask(t, section, field_masks, section_spans, prompt_length, total_visible)
+                kt = build_kt_mask(t, section, field_masks, section_spans, prompt_length, abs_t)
 
                 # Denominator: |K^(s)(x)| is added once per (sample, section) --
                 # the region size is a property of the section/sample, not of
@@ -168,8 +171,8 @@ def run(cfg, out_dir, gpu_id, samples=None):
                 if w_t not in ids_np[k_pos.numpy()]:
                     continue
 
-                weight = sample_tf.get(w_t, 0.0) * TFIDF_IDF.get(w_t, TFIDF_DEFAULT_IDF)
-                c1_entries.append((abs_t, w_t, kt, weight))
+                weight = sample_tf.get(w_t, 0.0) * idf_table.get(w_t, default_idf)
+                c1_entries.append(C1Entry(abs_t, w_t, kt, weight))
 
             if not c1_entries and not rate_attn_entries:
                 continue
@@ -178,10 +181,10 @@ def run(cfg, out_dir, gpu_id, samples=None):
             sample_rate_mass_analyze_gpu.zero_()
             sample_rate_mass_match_gpu.zero_()
 
-            _abs_ts = torch.tensor([e[0] for e in c1_entries], device=device)
-            _w_ts = torch.tensor([e[1] for e in c1_entries], device=device)
-            _kts_gpu = [e[2].to(device) for e in c1_entries]
-            _weights = torch.tensor([e[3] for e in c1_entries], device=device, dtype=torch.float32)
+            _abs_ts = torch.tensor([e.abs_t for e in c1_entries], device=device)
+            _w_ts = torch.tensor([e.w_t for e in c1_entries], device=device)
+            _kts_gpu = [e.kt.to(device) for e in c1_entries]
+            _weights = torch.tensor([e.weight for e in c1_entries], device=device, dtype=torch.float32)
             _ids_gpu = torch.tensor(ids_np, device=device)
             _n_entries = len(c1_entries)
 

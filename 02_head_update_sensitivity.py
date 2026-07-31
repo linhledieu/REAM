@@ -32,26 +32,23 @@ above, which uses delta_sq (squared deltas) instead:
   average_kv_group_deltas(h // gqa_ratio).
 
 Usage:
-  python 02_head_update_sensitivity.py --domain book --out_dir /path/to/output_dir
+  python 02_head_update_sensitivity.py --domain book --out_dir /path/to/output_dir [--gpu 0]
 """
 import argparse
 import os
 import pickle
-import sys
 import time
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from utils.kv_utils import average_kv_group_deltas
 from utils.fisher_utils import accumulate_head_risk
 from utils.model_utils import load_reasoning_model, get_qkvo_param_names, get_head_config
 
 import configs
 
-DEVICE = "cuda:0"
 LOG_EVERY = 20
 
 
@@ -61,6 +58,11 @@ def build_attn_delta_sq_cache(ptv, num_layers, H_q, H_kv):
         dq = torch.stack([ptv["qk"][layer][h]["dQ_proj"] for h in range(H_q)], dim=0).transpose(1, 2)
         cache["q"][layer] = (dq ** 2).contiguous()
 
+        # movedim, not transpose: O_proj's per-head axis is on the INPUT side
+        # of the projection (opposite of Q/K/V, where it's on the output
+        # side -- see build_task_vectors.py's dO slicing), so stacking heads
+        # here lands the head axis at position 1, not 0 -- matches
+        # attn_head_axis["o"]=1 below.
         do = torch.stack([ptv["vo"][layer][h]["dO_proj"] for h in range(H_q)], dim=0).movedim(0, 1)
         cache["o"][layer] = (do ** 2).contiguous()
 
@@ -126,8 +128,10 @@ def main():
                           "points at a reused external artifact rather than this script's output.")
     ap.add_argument("--dr_masks_path", default=None,
                      help="Overrides configs.py's dr_masks_path if given.")
+    ap.add_argument("--gpu", type=int, default=0)
     args = ap.parse_args()
 
+    DEVICE = f"cuda:{args.gpu}"
     cfg = configs.get(args.domain)
     dr_masks_path = args.dr_masks_path or cfg.get("dr_masks_path")
     if dr_masks_path is None:
@@ -209,45 +213,56 @@ def main():
     print(f"Starting full-trace elementwise Fisher pass (Q/K/V/O): {total} usable records", flush=True)
 
     t0 = time.time()
+    n_skipped = 0
     for rec_i, record in enumerate(valid_records):
-        input_tensor = torch.tensor([record["input_ids"]], dtype=torch.long, device=DEVICE)
+        try:
+            input_tensor = torch.tensor([record["input_ids"]], dtype=torch.long, device=DEVICE)
 
-        outputs = model(input_ids=input_tensor, use_cache=False)
-        logits = outputs.logits
+            outputs = model(input_ids=input_tensor, use_cache=False)
+            logits = outputs.logits
 
-        span_indices = record["span_masks"]["full"]
-        contributions = []
-        for t in span_indices:
-            if t == 0:
+            span_indices = record["span_masks"]["full"]
+            contributions = []
+            for t in span_indices:
+                if t == 0:
+                    continue
+                target = record["input_ids"][t]
+                lp = F.log_softmax(logits[0, t - 1, :].float(), dim=-1)[target]
+                contributions.append(-lp)
+            if not contributions:
                 continue
-            target = record["input_ids"][t]
-            lp = F.log_softmax(logits[0, t - 1, :].float(), dim=-1)[target]
-            contributions.append(-lp)
-        if not contributions:
+
+            loss = torch.stack(contributions).mean()
+            loss.backward()
+
+            for pt in ("q", "k", "v", "o"):
+                H = proj_H[pt]
+                for l, pname in enumerate(attn_param_names[pt + "_proj"]):
+                    param = model.get_parameter(pname)
+                    if param.grad is None:
+                        continue
+                    grad = param.grad.float()
+                    risk = accumulate_head_risk(grad, attn_delta_sq[pt][l], H, head_dim, pt)
+                    attn_accumulators[pt][l] += risk.cpu()
+
+            model.zero_grad()
+            count += 1
+
+            if (rec_i + 1) % LOG_EVERY == 0 or rec_i == 0:
+                elapsed = time.time() - t0
+                print(f"  progress {rec_i+1}/{total} seq_len={len(record['input_ids'])} "
+                      f"span_tokens={len(span_indices)} loss={loss.item():.4f} elapsed={elapsed:.1f}s", flush=True)
+
+        except Exception as exc:
+            import traceback
+            print(f"ERROR record {rec_i} (seq_len={len(record['input_ids'])}): {exc}")
+            traceback.print_exc()
+            model.zero_grad()
+            torch.cuda.empty_cache()
+            n_skipped += 1
             continue
 
-        loss = torch.stack(contributions).mean()
-        loss.backward()
-
-        for pt in ("q", "k", "v", "o"):
-            H = proj_H[pt]
-            for l, pname in enumerate(attn_param_names[pt + "_proj"]):
-                param = model.get_parameter(pname)
-                if param.grad is None:
-                    continue
-                grad = param.grad.float()
-                risk = accumulate_head_risk(grad, attn_delta_sq[pt][l], H, head_dim, pt)
-                attn_accumulators[pt][l] += risk.cpu()
-
-        model.zero_grad()
-        count += 1
-
-        if (rec_i + 1) % LOG_EVERY == 0 or rec_i == 0:
-            elapsed = time.time() - t0
-            print(f"  progress {rec_i+1}/{total} seq_len={len(record['input_ids'])} "
-                  f"span_tokens={len(span_indices)} loss={loss.item():.4f} elapsed={elapsed:.1f}s", flush=True)
-
-    print(f"\nDone. count={count}, elapsed={time.time()-t0:.1f}s", flush=True)
+    print(f"\nDone. count={count}, elapsed={time.time()-t0:.1f}s (skipped {n_skipped}/{total})", flush=True)
 
     d_h_raw = {pt: attn_accumulators[pt] / max(1, count) for pt in ("q", "k", "v", "o")}
     for pt, d in d_h_raw.items():

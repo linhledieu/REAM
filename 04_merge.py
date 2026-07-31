@@ -89,7 +89,23 @@ def main():
     tokenizer = AutoTokenizer.from_pretrained(cfg["model_r_path"])
 
     num_q_heads = model.config.num_attention_heads
+    num_layers = model.config.num_hidden_layers
     gqa_ratio = num_q_heads // kv_heads  # e.g. 16 // 2 = 8
+
+    for pt in ("q", "o"):
+        assert alpha[pt].shape == (num_layers, num_q_heads), (
+            f"alpha_{pt}.pt shape {tuple(alpha[pt].shape)} != expected "
+            f"({num_layers}, {num_q_heads}) -- coefficients_dir doesn't match "
+            "this task vector/model; a silent shape-compatible mismatch here "
+            "would apply wrong coefficients."
+        )
+    for pt in ("k", "v"):
+        assert alpha[pt].shape == (num_layers, kv_heads), (
+            f"alpha_{pt}.pt shape {tuple(alpha[pt].shape)} != expected "
+            f"({num_layers}, {kv_heads}) -- coefficients_dir doesn't match "
+            "this task vector/model; a silent shape-compatible mismatch here "
+            "would apply wrong coefficients."
+        )
 
     attn_mod_count = 0
     ffn_mod_count = 0
@@ -152,22 +168,22 @@ def main():
             layer = model.model.layers[li]
             a_ffn = float(alpha_ffn[li].item()) if alpha_ffn is not None else 1.0
             if "dGate_proj" in ffn_data:
-                d = ffn_data["dGate_proj"].to(dtype)
-                layer.mlp.gate_proj.weight.data += a_ffn * d
+                d = ffn_data["dGate_proj"].float()
+                layer.mlp.gate_proj.weight.data += (a_ffn * d).to(dtype)
                 ffn_mod_count += 1
             if "dUp_proj" in ffn_data:
-                d = ffn_data["dUp_proj"].to(dtype)
-                layer.mlp.up_proj.weight.data += a_ffn * d
+                d = ffn_data["dUp_proj"].float()
+                layer.mlp.up_proj.weight.data += (a_ffn * d).to(dtype)
                 ffn_mod_count += 1
             if "dDown_T_proj" in ffn_data:
-                d = ffn_data["dDown_T_proj"].to(dtype)
+                d = ffn_data["dDown_T_proj"].float()
                 w = layer.mlp.down_proj.weight
-                # down_proj is [hidden_size, intermediate_size]; these differ   
+                # down_proj is [hidden_size, intermediate_size]; these differ
                 # for every supported backbone (e.g. 2048 vs 11008).
                 if d.shape == w.shape:
-                    w.data += a_ffn * d
+                    w.data += (a_ffn * d).to(dtype)
                 elif d.T.shape == w.shape:
-                    w.data += a_ffn * d.T
+                    w.data += (a_ffn * d.T).to(dtype)
                 else:
                     raise ValueError(
                         f"layer {li}: dDown_T_proj shape {tuple(d.shape)} matches "

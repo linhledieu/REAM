@@ -1,17 +1,31 @@
 """Two-track alpha* solver for the Q/O and K/V risk tracks.
 
 Each track independently solves:
-  max sum(w * alpha)  s.t.  sum(r * alpha^2) <= eps,  0 <= alpha <= alpha_bar
-water-filling: alpha_i = clip(w_i/(2*mu*r_i), 0, alpha_bar), mu found by
-bisection so the risk constraint is (just) satisfied (Appendix KKT derivation).
-
-s_b = exp(gamma*(kappa_b+faith_b))*d_b is NOT assembled in one place: the
-faith term is pre-folded into d by the caller (run.py: d_*_eff =
-d * exp(GAMMA*faith)) before track1_QO/track2_KV apply exp(gamma*kappa) to
-it. Algebraically exact, but s_b is only reconstructable by reading this
-file together with run.py's d_*_eff lines.
+  max sum(w * alpha)  s.t.  sum(s * alpha^2) <= eps,  0 <= alpha <= alpha_bar
+water-filling: alpha_i = clip(w_i/(2*mu*s_i), 0, alpha_bar), mu found by
+bisection so the risk constraint is satisfied (Appendix KKT derivation).
 """
 import numpy as np
+
+
+def risk_term(kappa, faith, d, gamma):
+    """s_b = exp(gamma*(kappa_b+faith_b)) * d_b -- the paper's Sec 4.3 risk
+    weight. kappa, faith, d: same shape (per-head or per-group)."""
+    return np.exp(gamma * (kappa + faith)) * d
+
+
+def group_max(x_h, gqa_ratio, H_kv):
+    """Reduce per-head (num_layers, H_q) to per-group (num_layers, H_kv) via
+    max over each group's member heads -- protects the worst-case head in
+    the group. Used to derive kappa_g/faith_g from their per-head values."""
+    assert x_h.shape[1] == gqa_ratio * H_kv, (
+        f"H_q={x_h.shape[1]} != gqa_ratio*H_kv={gqa_ratio * H_kv} -- "
+        "h_q/h_kv config mismatch would silently drop heads from the group max"
+    )
+    return np.stack(
+        [x_h[:, g * gqa_ratio:(g + 1) * gqa_ratio].max(axis=1) for g in range(H_kv)],
+        axis=1,
+    )
 
 
 def solve_budgeted_injection(w, r, alpha_bar, eps, tol=1e-10, max_expand=60):
@@ -67,32 +81,45 @@ def compute_kappa(R_h, delta=1e-8):
     return 1.0 / (1.0 + np.exp(-z))
 
 
-def track1_QO(kappa_h, d_h_QO, w_h_QO, gamma, alpha_bar, eps_QO):
-    """kappa_h, d_h_QO, w_h_QO: shape (num_layers, H_q). Returns alpha_h_QO*, same shape."""
-    r_h = np.exp(gamma * kappa_h) * d_h_QO
-    alpha_flat, mu = solve_budgeted_injection(w_h_QO.flatten(), r_h.flatten(), alpha_bar, eps_QO)
-    return alpha_flat.reshape(kappa_h.shape), mu
+def track1_QO(s_h_QO, w_h_QO, alpha_bar, eps_QO):
+    """s_h_QO: risk_term(kappa_h, faith, d_h_QO, gamma), shape (num_layers, H_q).
+    Returns alpha_h_QO*, same shape."""
+    alpha_flat, mu = solve_budgeted_injection(w_h_QO.flatten(), s_h_QO.flatten(), alpha_bar, eps_QO)
+    return alpha_flat.reshape(s_h_QO.shape), mu
 
 
-def track2_KV(kappa_h, d_g_KV, w_g_KV, gamma, alpha_bar, eps_KV, gqa_ratio=None, H_kv=None):
-    """kappa_h: (num_layers, H_q). d_g_KV, w_g_KV: (num_layers, H_kv).
-    Returns alpha_g_KV*, (num_layers, H_kv).
-    kappa_g is the MAX (not mean) of its member heads' kappa_h -- protect the
-    worst-case head in the group.
+def track2_KV(s_g_KV, w_g_KV, alpha_bar, eps_KV):
+    """s_g_KV: risk_term(kappa_g, faith_g, d_g_KV, gamma), shape (num_layers, H_kv),
+    with kappa_g/faith_g already reduced from per-head via group_max() --
+    protecting the worst-case head in each GQA group. Returns alpha_g_KV*,
+    same shape."""
+    alpha_flat, mu = solve_budgeted_injection(w_g_KV.flatten(), s_g_KV.flatten(), alpha_bar, eps_KV)
+    return alpha_flat.reshape(s_g_KV.shape), mu
 
-    gqa_ratio/H_kv have no usable default on purpose: they're architecture-
-    specific (Qwen-3B: 8/2, Qwen-7B: 7/4), and a silently-picked default
-    here would corrupt the K/V grouping for any backbone that doesn't match
-    it. Callers must source them from the model's own config (see run.py's
-    GQA_RATIO/H_KV, derived from configs.py's h_q/h_kv).
+
+def solve_alphas(kappa_h, faith_h, d_QO, d_KV, w_QO, w_KV, gamma, alpha_bar, frac,
+                  gqa_ratio, H_kv, late_start, late_end, late_ceil):
+    """Full \\S4.3 allocation, from raw per-head kappa/faith/Fisher terms to
+    merge coefficients. kappa_h, faith_h, d_QO, w_QO: (num_layers, H_q).
+    d_KV, w_KV: (num_layers, H_kv).
+
+    Returns (a_QO, a_KV, a_F): per-head Q/O, per-group K/V, and per-layer
+    FFN coefficients. a_F is the mean of that layer's Q/O coefficients,
+    with the late-layer exclusion window [late_start,late_end) clamped to
+    late_ceil.
     """
-    if gqa_ratio is None or H_kv is None:
-        raise ValueError("gqa_ratio and H_kv must be passed explicitly per model architecture")
-    L = kappa_h.shape[0]
-    kappa_g = np.zeros((L, H_kv))
-    for g in range(H_kv):
-        members = slice(g * gqa_ratio, (g + 1) * gqa_ratio)
-        kappa_g[:, g] = kappa_h[:, members].max(axis=1)
-    r_g = np.exp(gamma * kappa_g) * d_g_KV
-    alpha_flat, mu = solve_budgeted_injection(w_g_KV.flatten(), r_g.flatten(), alpha_bar, eps_KV)
-    return alpha_flat.reshape(d_g_KV.shape), mu
+    kappa_g = group_max(kappa_h, gqa_ratio, H_kv)
+    faith_g = group_max(faith_h, gqa_ratio, H_kv)
+
+    s_QO = risk_term(kappa_h, faith_h, d_QO, gamma)
+    s_KV = risk_term(kappa_g, faith_g, d_KV, gamma)
+    eps_QO = frac * alpha_bar ** 2 * s_QO.sum()
+    eps_KV = frac * alpha_bar ** 2 * s_KV.sum()
+
+    a_QO, _ = track1_QO(s_QO, w_QO, alpha_bar, eps_QO)
+    a_KV, _ = track2_KV(s_KV, w_KV, alpha_bar, eps_KV)
+
+    a_F = a_QO.mean(axis=1).copy()
+    a_F[late_start:late_end] = np.minimum(a_F[late_start:late_end], late_ceil)
+
+    return a_QO, a_KV, a_F

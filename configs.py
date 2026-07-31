@@ -62,7 +62,6 @@ GAMMA = 3.0       # gamma: exponential-multiplier strength
 FRAC = 0.30       # rho: injection-budget fraction
 LATE_CEIL = 0.0   # merge coefficient enforced for excluded late FFN layers
 
-
 def get(domain: str) -> dict:
     if domain not in DOMAINS:
         raise ValueError(f"Unknown domain {domain!r}. Choices: {sorted(DOMAINS)}")

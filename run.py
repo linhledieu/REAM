@@ -6,11 +6,6 @@ pairings via --domain. Assumes 01_head_reasoning_aware.py and 02_head_update_sen
 have already been run for this domain (their outputs are read from
 configs.py's retrieval_criticality_dir/fisher_base paths).
 
-Single script replacing four near-identical per-domain production configs
-(run_music.py, run_book.py, run_yelp.py, run_yelp_7b.py) -- only --domain
-changes; every hyperparameter, path, and architecture constant comes from
-configs.py.
-
 Usage:
   python run.py --domain book [--gpu 0]
 """
@@ -26,15 +21,12 @@ import torch
 
 import configs
 
-# 03_allocation.py starts with a digit, so it can't be `import`ed by name --
-# load it by file path instead. (04_merge.py is always invoked as a
-# subprocess below, so it never needs this treatment.)
 _spec = importlib.util.spec_from_file_location(
     "allocation", os.path.join(os.path.dirname(os.path.abspath(__file__)), "03_allocation.py")
 )
 allocation = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(allocation)
-compute_kappa, track1_QO, track2_KV = allocation.compute_kappa, allocation.track1_QO, allocation.track2_KV
+compute_kappa, solve_alphas = allocation.compute_kappa, allocation.solve_alphas
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BENCH = configs.BENCH_PATH
@@ -55,46 +47,24 @@ def solve_and_save(cfg, coef_dir, late_start=None, late_end=None, alpha_bar=None
     R_h_path = f"{cfg['retrieval_criticality_dir']}/R_h_analytical_matrix.npy"
     faith_path = f"{cfg['retrieval_criticality_dir']}/rate_attention_faithfulness.npz"
     kappa_h = compute_kappa(np.load(R_h_path))
-    L = kappa_h.shape[0]
-    kappa_g = np.array([[kappa_h[l, g * GQA_RATIO:(g + 1) * GQA_RATIO].max() for g in range(H_KV)] for l in range(L)])
+    faith_h = np.load(faith_path, allow_pickle=True)["fine_faithfulness_match"]
 
-    faith = np.load(faith_path, allow_pickle=True)["fine_faithfulness_match"]
-    faith_g = faith.reshape(L, H_KV, GQA_RATIO).max(axis=2)
-
-    # r_QO/r_KV here ARE the paper's s_b = exp(GAMMA*(kappa_b+faith_b)) * d_b
-    # in full (single shared GAMMA scaling both kappa and faith -- see
-    # configs.py), used only to size the risk budget eps below. track1_QO/
-    # track2_KV (03_allocation.py) reconstruct this same s_b internally as
-    # exp(GAMMA*kappa) * d_eff, where d_eff below pre-folds in the
-    # exp(GAMMA*faith) factor -- algebraically identical to computing s_b
-    # directly (multiplication is commutative/associative), just split
-    # across two files. See 03_allocation.py's module docstring.
+    # late_start/late_end/alpha_bar/late_ceil/frac all default to configs.py's
+    # per-domain/production choice but can be overridden (e.g. to test an
+    # alternative window/coefficient from a sweep) without touching the
+    # production default.
     GAMMA = configs.GAMMA
     FRAC = configs.FRAC if frac is None else frac
     ALPHA_BAR = configs.ALPHA_BAR if alpha_bar is None else alpha_bar
     LATE_CEIL = configs.LATE_CEIL if late_ceil is None else late_ceil
-    r_QO = np.exp(GAMMA * (kappa_h + faith)) * d_QO
-    r_KV = np.exp(GAMMA * (kappa_g + faith_g)) * d_KV
-    eps_QO = FRAC * ALPHA_BAR ** 2 * r_QO.sum()
-    eps_KV = FRAC * ALPHA_BAR ** 2 * r_KV.sum()
-
-    d_QO_eff = d_QO * np.exp(GAMMA * faith)
-    d_KV_eff = d_KV * np.exp(GAMMA * faith_g)
-    a_QO, _ = track1_QO(kappa_h, d_QO_eff, w_QO, GAMMA, ALPHA_BAR, eps_QO)
-    a_KV, _ = track2_KV(kappa_h, d_KV_eff, w_KV, GAMMA, ALPHA_BAR, eps_KV, gqa_ratio=GQA_RATIO, H_kv=H_KV)
-
-    # FFN: mean of that layer's Q/O head-level coefficients (\\S4.3), with
-    # the late-layer exclusion window clamped to LATE_CEIL. late_start/
-    # late_end/alpha_bar/late_ceil/frac all default to configs.py's per-
-    # domain/production choice but can be overridden (e.g. to test an
-    # alternative window/coefficient from a sweep) without touching the
-    # production default.
-    a_F = a_QO.mean(axis=1).copy()
     if late_start is None:
         late_start = cfg["late_start"]
     if late_end is None:
         late_end = cfg["late_end"]
-    a_F[late_start:late_end] = np.minimum(a_F[late_start:late_end], LATE_CEIL)
+
+    a_QO, a_KV, a_F = solve_alphas(kappa_h, faith_h, d_QO, d_KV, w_QO, w_KV, GAMMA, ALPHA_BAR, FRAC,
+                                    GQA_RATIO, H_KV, late_start, late_end, LATE_CEIL)
+
     print(f"FFN exclusion window: [{late_start},{late_end})"
           + (" (production default)" if (late_start, late_end) == (cfg["late_start"], cfg["late_end"]) else " (OVERRIDE)"),
           flush=True)
@@ -183,6 +153,8 @@ def main():
     args = ap.parse_args()
     if (args.late_start is None) != (args.late_end is None):
         ap.error("--late_start and --late_end must be given together")
+    if args.late_start is not None and args.late_start >= args.late_end:
+        ap.error(f"--late_start ({args.late_start}) must be < --late_end ({args.late_end})")
 
     cfg = configs.get(args.domain)
     tag = f"{args.domain}_ream{args.tag_suffix}"
